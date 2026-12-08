@@ -149,10 +149,12 @@ class AppConfig:
 
     def validate(self) -> Optional[str]:
         """返回错误描述字符串;None 表示通过。"""
-        if not self.username:
-            return "username 不能为空"
-        if not self.password:
-            return "password 不能为空"
+        is_uai_only = bool(self.class_urls) and all("uai.unipus.cn" in u for u in self.class_urls)
+        if self.automode and not is_uai_only:
+            if not self.username:
+                return "自动模式 username 不能为空"
+            if not self.password:
+                return "自动模式 password 不能为空"
         if self.driver not in {"Edge", "Chrome"}:
             return f"Driver 必须是 Edge 或 Chrome,当前: {self.driver!r}"
         if self.automode and not self.class_urls:

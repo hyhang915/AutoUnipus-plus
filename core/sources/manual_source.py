@@ -112,21 +112,38 @@ class ManualAnswerSource(AnswerSource):
                 )
 
         # 3) fuzzy_by_title 模糊
+        # 支持整串子串匹配,也支持用 "|" 分段的多关键词全部命中(如 "Less is more | Paragraph translation | Task 1"),
+        # 按命中关键词总长度降序优先最精确的 key
         title_norm = _normalize(query.title)
         if title_norm:
             by_title = self._data.get("fuzzy_by_title") or {}
+            best: Optional[tuple[int, str, list]] = None
             for key, items in by_title.items():
-                key_norm = _normalize(key)
-                if key_norm and key_norm in title_norm:
-                    if items:
-                        logger.info(
-                            f"[{self.name}] 标题模糊命中 key={key!r} "
-                            f"({len(items)} 条)"
-                        )
-                        return AnswerResult(
-                            answers=self._to_parsed(items),
-                            source=f"{self.name}:title",
-                        )
+                if not items:
+                    continue
+                if "|" in key:
+                    parts = [_normalize(p) for p in key.split("|")]
+                    parts = [p for p in parts if p]
+                    if parts and all(p in title_norm for p in parts):
+                        score = sum(len(p) for p in parts)
+                        if best is None or score > best[0]:
+                            best = (score, key, items)
+                else:
+                    key_norm = _normalize(key)
+                    if key_norm and key_norm in title_norm:
+                        score = len(key_norm)
+                        if best is None or score > best[0]:
+                            best = (score, key, items)
+            if best is not None:
+                _, key, items = best
+                logger.info(
+                    f"[{self.name}] 标题模糊命中 key={key!r} "
+                    f"({len(items)} 条)"
+                )
+                return AnswerResult(
+                    answers=self._to_parsed(items),
+                    source=f"{self.name}:title",
+                )
 
         # 都没命中 — 给用户一个清晰的提示
         logger.tip(
