@@ -79,20 +79,23 @@ class BlankHandler(QuestionHandler):
     name = "blank"
 
     def detect(self, page: Page) -> List[ElementHandle]:
-        # 找题目容器(含 input/textarea 但不含 radio/checkbox)
+        # 直接定位每个可输入空位(兼容新版 React 渲染的不带 type 属性的 <input> 以及 Banked cloze 同段多空)
         try:
-            blocks = page.query_selector_all(
-                "div.question:has(input[type=text]):not(:has(input[type=radio])):not(:has(input[type=checkbox]))"
-            )
+            blocks = page.query_selector_all(", ".join(_INPUT_SELECTORS))
         except Exception:
             blocks = []
-        # 兜底:如果没匹配到容器,直接用裸 input
-        if not blocks:
+        out: list[ElementHandle] = []
+        for b in blocks:
+            if not _safe_is_visible(b):
+                continue
             try:
-                blocks = page.query_selector_all("input[type=text], textarea")
+                t = (b.evaluate("e => (e.type || '').toLowerCase()") or "")
+                if t in ("radio", "checkbox", "hidden", "submit", "button", "file"):
+                    continue
             except Exception:
-                blocks = []
-        return [b for b in blocks if _safe_is_visible(b)]
+                pass
+            out.append(b)
+        return out
 
     def fill(self, page: Page, element: ElementHandle, answer: ParsedAnswer) -> bool:
         if not answer.answers:

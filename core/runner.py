@@ -65,10 +65,20 @@ def _is_listening(page: Page) -> bool:
 
 
 def _get_page_title(page: Page) -> str:
-    """汇总当前题目页可见的标题/Tab 文本,用作 ManualSource 模糊匹配的依据."""
+    """汇总当前题目页可见的标题/面包屑/激活Tab 文本,用作 ManualSource 模糊匹配的依据."""
     js = """
     () => {
         const out = [];
+        const seen = new Set();
+        const add = (raw) => {
+            const t = (raw || '').trim().replace(/\\s+/g, ' ');
+            if (t && t.length < 200 && !seen.has(t)) {
+                seen.add(t);
+                out.push(t);
+            }
+        };
+
+        // 1. 老版 U校园选择器
         const sels = [
             '[class*=layoutHeaderStyle][class*=menuList]',
             '[class*=layoutHeaderStyle]',
@@ -77,17 +87,43 @@ def _get_page_title(page: Page) -> str:
             '[role=tab][aria-selected=true]',
             '[class*=tab][class*=active]',
         ];
-        const seen = new Set();
         for (const s of sels) {
             for (const el of document.querySelectorAll(s)) {
-                const t = (el.innerText || '').trim().replace(/\\s+/g, ' ');
-                if (t && t.length < 200 && !seen.has(t)) {
-                    seen.add(t);
-                    out.push(t);
+                add(el.innerText);
+            }
+        }
+
+        // 2. 新版 U校园 AI (ucontent.unipus.cn) 顶部单行面包屑 + 激活的 Tab / Task 胶囊
+        const isBlueish = (rgb) => {
+            const m = (rgb || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
+            if (!m) return false;
+            const r = +m[1], g = +m[2], b = +m[3];
+            return b > 140 && b > r + 40;
+        };
+        for (const el of document.querySelectorAll('div, span, li, button, a, p, nav, header')) {
+            const rect = el.getBoundingClientRect();
+            if (rect.width === 0 || rect.height === 0 || rect.top < 0 || rect.top > 175) continue;
+            const txt = (el.innerText || '').trim().replace(/\\s+/g, ' ');
+            if (!txt || txt.length > 150 || txt === '>') continue;
+
+            // 单行面包屑栏: 最顶部 (top < 65), 高度 <= 64px (不会包进下面的 Tab 栏), 含 ">" 且长度 > 5
+            if (rect.top < 65 && rect.height <= 64 && txt.includes('>') && txt.length > 5) {
+                add(txt);
+                continue;
+            }
+            // 激活的 Tab / Task 胶囊: 位于顶部导航区 (top < 175), 近叶子节点, 短文本, 带 active/selected 或蓝色高亮
+            if (rect.top >= 45 && el.children.length <= 2 && rect.height < 56 && txt.length <= 50) {
+                const cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
+                const st = getComputedStyle(el);
+                const activeByClass = /active|selected|current/.test(cls);
+                const activeByStyle = isBlueish(st.backgroundColor) ||
+                    (isBlueish(st.borderColor) && parseFloat(st.borderTopWidth || '0') > 0);
+                if (activeByClass || activeByStyle) {
+                    add(txt);
                 }
             }
         }
-        return out.slice(0, 6).join(' | ');
+        return out.slice(0, 8).join(' | ');
     }
     """
     try:
@@ -250,11 +286,45 @@ class AnswerResolver:
 # ============================================================
 
 def _launch_browser(p, driver: str):
+    launch_args = [
+        "--disable-blink-features=AutomationControlled",
+        "--proxy-bypass-list=*.unipus.cn;unipus.cn;localhost;127.0.0.1",
+        "--disable-quic",
+    ]
     if driver == "Chrome":
         logger.info("正在启动 Chrome 浏览器...")
-        return p.chromium.launch(channel="chrome", headless=False)
+        return p.chromium.launch(channel="chrome", headless=False, args=launch_args)
     logger.info("正在启动 Edge 浏览器...")
-    return p.chromium.launch(channel="msedge", headless=False)
+    return p.chromium.launch(channel="msedge", headless=False, args=launch_args)
+
+
+def _init_page_manual(p, config: AppConfig, start_url: str = "https://uai.unipus.cn/app/cmgt/course-management") -> tuple[Page, NetworkSniffer]:
+    """手动登录入口:打开浏览器让用户完全手动登录(支持密码/短信/微信/学校认证/新版 U校园 AI)."""
+    browser = _launch_browser(p, config.driver)
+    context = browser.new_context()
+    context.grant_permissions(["microphone", "camera"])
+    page = context.new_page()
+    page.set_default_timeout(300_000)
+
+    sniffer = NetworkSniffer()
+    sniffer.attach(page)
+    setattr(page, "_autounipus_sniffer", sniffer)
+
+    try:
+        viewsize = page.evaluate(
+            "() => ({ width: window.screen.availWidth, height: window.screen.availHeight })"
+        )
+        viewsize["height"] = max(viewsize.get("height", 800) - 50, 500)
+        page.set_viewport_size(viewsize)
+    except Exception:
+        pass
+
+    logger.info(f"已打开浏览器，正在前往 {start_url} ...")
+    try:
+        page.goto(start_url, wait_until="domcontentloaded", timeout=15_000)
+    except Exception:
+        pass
+    return page, sniffer
 
 
 def _init_page(p, config: AppConfig) -> tuple[Page, NetworkSniffer]:
@@ -636,13 +706,68 @@ def _save_to_manual_library(
 
 
 def _click_next_or_submit(page: Page) -> bool:
-    """点击 提交栏 最后一个按钮(下一页 / 提交).返回是否点到了."""
+    """点击 提交栏 按钮(提交 / Submit / 下一页).兼容老版与新版 U校园 AI."""
     try:
+        # 1) 老版 U校园选择器
         buttons = page.locator(".submit-bar-pc--btn-1_Xvo").all()
-        if not buttons:
-            return False
-        buttons[-1].click()
-        return True
+        if buttons:
+            buttons[-1].click()
+            return True
+
+        # 2) 新版 U校园 AI 兜底:遍历主页面及所有子 frame, 去空格后按文案匹配 ("提 交" / "提交" / "Submit")
+        find_js = """
+        () => {
+            const isVis = (el) => {
+                const r = el.getBoundingClientRect();
+                return r.width > 16 && r.height > 14;
+            };
+            const isDisabled = (el) => {
+                if (el.disabled === true) return true;
+                if (el.getAttribute('aria-disabled') === 'true') return true;
+                const cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
+                return /(^|[\\s_-])disabled($|[\\s_-])/.test(cls) && !/not[-_]?disabled/.test(cls);
+            };
+            const cands = [];
+            for (const el of document.querySelectorAll('button, [role=button], a, div, span')) {
+                if (el.children.length > 3) continue;
+                const t = (el.innerText || el.textContent || '').replace(/\\s+/g, '');
+                if (!t || t.length > 12) continue;
+                if (!isVis(el) || isDisabled(el)) continue;
+                if (/^(提交|Submit|交卷|提交答案|全部提交)$/i.test(t)) {
+                    cands.push({ prio: 1, kids: el.children.length, y: el.getBoundingClientRect().top, el, t });
+                } else if (/^(下一页|下一题|Next|完成)$/i.test(t)) {
+                    cands.push({ prio: 2, kids: el.children.length, y: el.getBoundingClientRect().top, el, t });
+                }
+            }
+            if (!cands.length) return null;
+            // 优先"提交", 同优先级优先最内层且最靠下的按钮
+            cands.sort((a, b) => a.prio - b.prio || a.kids - b.kids || b.y - a.y);
+            return cands[0].el;
+        }
+        """
+        for frame in page.frames:
+            try:
+                btn_handle = frame.evaluate_handle(find_js)
+                btn = btn_handle.as_element()
+                if btn is not None:
+                    txt = (btn.evaluate("e => (e.innerText || e.textContent || '').trim()") or "")
+                    btn.scroll_into_view_if_needed(timeout=2000)
+                    btn.click(timeout=3000, force=True)
+                    logger.info(f"[runner] 已点击提交按钮: {txt!r}")
+                    return True
+            except Exception:
+                continue
+
+        # 兜底打印页面底部可点击文本,方便排查
+        try:
+            debug_btns = page.evaluate(
+                "() => Array.from(document.querySelectorAll('button, [role=button], a'))"
+                ".map(e => (e.innerText || '').trim()).filter(Boolean).slice(-8)"
+            )
+            logger.warn(f"[runner] 未找到提交按钮,页面按钮候选: {debug_btns}")
+        except Exception:
+            pass
+        return False
     except Exception as e:
         logger.warn(f"点击下一页/提交失败: {e}")
         return False
@@ -734,8 +859,8 @@ def _safe_submit(page: Page, *, cool_down: int = 60) -> bool:
 # 题目提交完成后的弹窗特征文字
 _COMPLETION_POPUP_JS = r"""
 () => {
-    // 强匹配:含"本次共完成 N 道题"或"正确率为 NN%"或"查看答案"按钮的弹窗
-    const STRONG = /(本次共完成|正确率\s*[为:：]?\s*\d+\s*%|查看答案)/i;
+    // 强匹配:含"本次共完成 N 道题"或"正确率为 NN%"或"查看答案"按钮或新版"答题小结"
+    const STRONG = /(本次共完成|正确率\s*[为:：]?\s*\d+\s*%|查看答案|答题小结|答题情况)/i;
     // 弱匹配:含"得分""完成""平均分"等
     const WEAK = /(得分|平均分|本次答题|完成本次)/i;
 
@@ -991,8 +1116,14 @@ _TOTAL_QUESTIONS_RE = re.compile(r"本次共完成\s*(\d+)\s*道题")
 
 
 def _parse_total_questions(text: str) -> Optional[int]:
-    """从弹窗文本中抽出"本次共完成 N 道题"里的 N."""
+    """从弹窗文本中抽出"本次共完成 N 道题"或新版"共 N 道题"里的 N."""
     m = _TOTAL_QUESTIONS_RE.search(text or "")
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            return None
+    m = re.search(r"共\s*(\d+)\s*道题", text or "")
     if m:
         try:
             return int(m.group(1))
@@ -1002,20 +1133,35 @@ def _parse_total_questions(text: str) -> Optional[int]:
 
 
 def _parse_accuracy(text: str) -> Optional[int]:
-    """从弹窗文本里抽出正确率百分比(0-100). 无法识别返回 None.支持小数."""
+    """从弹窗/答题小结文本里抽出正确率百分比(0-100). 无法识别返回 None.支持小数."""
     m = _ACCURACY_RE.search(text or "")
     if m:
         try:
             return max(0, min(100, int(round(float(m.group(1))))))
         except ValueError:
             return None
-    # 兜底:任意 NN.N% / NN%
+    # 兜底 1:任意 NN.N% / NN%
     m = re.search(r"([\d]+(?:\.[\d]+)?)\s*%", text or "")
     if m:
         try:
             return max(0, min(100, int(round(float(m.group(1))))))
         except ValueError:
             return None
+    # 兜底 2:新版 U校园 AI "答题小结"里的 "正确 (8/8)" 或 "提交平均分：100" / "100 分"
+    m = re.search(r"正确\s*\(\s*(\d+)\s*/\s*(\d+)\s*\)", text or "")
+    if m:
+        try:
+            ok_n, tot_n = int(m.group(1)), int(m.group(2))
+            if tot_n > 0:
+                return max(0, min(100, int(round(ok_n * 100.0 / tot_n))))
+        except ValueError:
+            pass
+    m = re.search(r"(?:提交平均分|得分)\s*[:：]\s*([\d]+(?:\.[\d]+)?)", text or "")
+    if m:
+        try:
+            return max(0, min(100, int(round(float(m.group(1))))))
+        except ValueError:
+            pass
     return None
 
 
@@ -1489,13 +1635,45 @@ _PURE_READING_DETECT_JS = r"""
             }
         }
     }
+    // 新版 U校园 AI 选择题可能用自定义圆形 A/B/C/D 按钮而非 input[type=radio]
+    let customChoiceGroups = 0;
+    if (radioGroups.size === 0 && checkboxGroups.size === 0) {
+        const allBadges = [];
+        for (const el of document.querySelectorAll('div, span, li, button, label, p')) {
+            if (el.children.length > 0) continue;
+            const t = (el.textContent || '').trim();
+            if (!/^[A-G]$/.test(t)) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width > 8 && r.width <= 64 && r.height > 8 && r.height <= 64) {
+                allBadges.push({ el, ch: t });
+            }
+        }
+        const seen = new Set();
+        for (const ab of allBadges.filter(b => b.ch === 'A')) {
+            let cur = ab.el.parentElement;
+            for (let depth = 0; depth < 8 && cur && cur !== document.body; depth++) {
+                const inside = allBadges.filter(b => cur.contains(b.el));
+                if (inside.filter(b => b.ch === 'A').length > 1) break;
+                const letters = new Set(inside.map(b => b.ch));
+                if (letters.has('A') && letters.has('B') && (letters.has('C') || inside.length >= 2)) {
+                    if (!seen.has(cur)) {
+                        seen.add(cur);
+                        customChoiceGroups++;
+                    }
+                    break;
+                }
+                cur = cur.parentElement;
+            }
+        }
+    }
     return {
         radioGroups: radioGroups.size,
         checkboxGroups: checkboxGroups.size,
+        customChoiceGroups,
         textInputs, textareas, selects,
-        // 用作"作答类问题数"汇总:radio/checkbox 按组(name)算 1 道,
+        // 用作"作答类问题数"汇总:radio/checkbox/自定义选择题按组算 1 道,
         // 其它每个 input 算 1 道
-        questionCount: radioGroups.size + checkboxGroups.size + textInputs + textareas + selects,
+        questionCount: radioGroups.size + checkboxGroups.size + customChoiceGroups + textInputs + textareas + selects,
     };
 }
 """
@@ -1839,6 +2017,145 @@ def _render_run_summary(
     logger.info("=" * 60)
 
 
+# ---------- 新版 U校园 AI (uai.unipus.cn) 课程目录枚举 ----------
+
+_TAG_UAI_REQUIRED_JS = r"""
+(skipCompleted) => {
+    document.querySelectorAll('[data-autounipus-uai-idx]').forEach(e => {
+        e.removeAttribute('data-autounipus-uai-idx');
+        e.removeAttribute('data-autounipus-row-title');
+    });
+    // 所有 Unit 的面板都会留在 DOM 里, 必须限定在当前激活的 itemActive 容器内查找
+    const root = document.querySelector('[class*="unipus-tabs_itemActive__"]') || document;
+    const unitEl = root.querySelector('[class*="courses-unit_unitNameLabel__"]');
+    const unitName = unitEl ? (unitEl.innerText || '').trim() : '';
+    const items = root.querySelectorAll('[class*="courses-unit_taskItemContainer__"]');
+    const tasks = [];
+    let idx = 0;
+    for (const item of items) {
+        const req = item.querySelector('[class*="courses-unit_taskRequireIcon__"]');
+        if (!req || !(req.innerText || '').includes('必修')) continue;
+        const nameEl = item.querySelector('[class*="courses-unit_taskTypeName__"]');
+        const stateEl = item.querySelector('[class*="courses-unit_nodePassStateTip__"]');
+        const name = nameEl ? (nameEl.innerText || '').trim() : '(未命名)';
+        const state = stateEl ? (stateEl.innerText || '').trim() : '';
+        if (skipCompleted && /已完成|已通过|100/.test(state)) continue;
+        const title = unitName ? `${unitName} · ${name}` : name;
+        item.setAttribute('data-autounipus-uai-idx', String(idx));
+        item.setAttribute('data-autounipus-row-title', title);
+        tasks.push({ idx, title, state });
+        idx++;
+    }
+    return { unitName, tasks };
+}
+"""
+
+
+def _run_uai_class(
+    page: Page,
+    class_url: str,
+    resolver: AnswerResolver,
+    handlers: list[QuestionHandler],
+    *,
+    submit: bool,
+    dry_run: bool,
+    cancel: Optional[threading.Event],
+    sniffer: Optional[NetworkSniffer] = None,
+    harvest_first_pass: bool = False,
+    reading_duration_sec: int = 8,
+) -> None:
+    """新版 U校园 AI (uai.unipus.cn) 自动模式:遍历所有 Unit Tab 下的未完成必修任务."""
+    if page.url != class_url:
+        try:
+            page.goto(class_url, wait_until="domcontentloaded", timeout=30_000)
+        except Exception:
+            pass
+
+    logger.system("等待新版 U校园课程目录加载(如果尚未登录,请在浏览器里手动登录)...")
+    page.wait_for_selector('[class*="unipus-tabs_tabItemContainer__"]', timeout=300_000)
+    page.wait_for_timeout(800)
+
+    try:
+        course_name = (
+            page.locator('[class*="courses-info_nameLabel__"]').first.text_content() or ""
+        ).strip() or "(未知新版课程)"
+    except Exception:
+        course_name = "(未知新版课程)"
+    logger.info(f"当前课程(新版 U校园 AI): {course_name}")
+
+    unit_tabs = page.locator('[class*="unipus-tabs_tabItemContainer__"]')
+    unit_count = unit_tabs.count()
+    logger.info(f"共检测到 {unit_count} 个 Unit 标签页,开始依次扫描未完成的必修任务...")
+
+    all_stats: list[ExerciseStats] = []
+    class_started_at = time.time()
+    global_idx = 0
+
+    for u_idx in range(unit_count):
+        _check_cancel(cancel)
+        tab = page.locator('[class*="unipus-tabs_tabItemContainer__"]').nth(u_idx)
+        tab_label = (tab.inner_text() or f"Unit {u_idx + 1}").strip()
+        try:
+            tab.scroll_into_view_if_needed(timeout=3000)
+            tab.click(timeout=5000)
+        except Exception as e:
+            logger.warn(f"[uai] 切换 {tab_label} 失败: {e}")
+            continue
+        page.wait_for_timeout(900)
+
+        info = page.evaluate(_TAG_UAI_REQUIRED_JS, True) or {}
+        tasks = info.get("tasks") or []
+        unit_name = info.get("unitName") or tab_label
+        if not tasks:
+            logger.info(f"[uai] {tab_label} ({unit_name}): 无未完成的必修任务,跳过")
+            continue
+
+        logger.info(f"[uai] {tab_label} ({unit_name}): 发现 {len(tasks)} 个未完成必修任务")
+        for t in tasks:
+            _check_cancel(cancel)
+            global_idx += 1
+            t_idx = t["idx"]
+            row_title = t["title"]
+            ex_stats = ExerciseStats(idx=global_idx, total=global_idx, row_title=row_title)
+            all_stats.append(ex_stats)
+            target_page: Optional[Page] = None
+            try:
+                # 重新打标确保句柄有效
+                page.evaluate(_TAG_UAI_REQUIRED_JS, True)
+                ex_locator = page.locator(f'[data-autounipus-uai-idx="{t_idx}"]')
+                if ex_locator.count() == 0:
+                    logger.warn(f"[uai] 找不到入口 {row_title!r},跳过")
+                    continue
+                logger.info(f"[uai] ⇒ 进入必修任务: {row_title} (状态={t.get('state') or '未知'})")
+                if sniffer is not None:
+                    sniffer.reset()
+                target_page = _click_exercise_open_target(page, ex_locator.first, sniffer)
+                _do_must_exercise(
+                    target_page, resolver, handlers,
+                    is_first=(global_idx == 1),
+                    submit=submit,
+                    dry_run=dry_run,
+                    harvest_first_pass=harvest_first_pass,
+                    reading_duration_sec=reading_duration_sec,
+                    stats=ex_stats,
+                )
+            except CancelledError:
+                raise
+            except Exception as e:
+                logger.error(f"[uai] 任务 {row_title!r} 作答异常: {e}")
+                ex_stats.error = str(e)
+            finally:
+                if target_page is not None and target_page is not page:
+                    try:
+                        target_page.close()
+                    except Exception:
+                        pass
+                page.wait_for_timeout(600)
+
+    logger.info(f"课程: {course_name} 已完成!")
+    _render_run_summary(course_name, all_stats, started_at=class_started_at)
+
+
 def _run_class(
     page: Page,
     class_url: str,
@@ -1852,6 +2169,16 @@ def _run_class(
     harvest_first_pass: bool = False,
     reading_duration_sec: int = 8,
 ) -> None:
+    if "uai.unipus.cn" in class_url:
+        _run_uai_class(
+            page, class_url, resolver, handlers,
+            submit=submit, dry_run=dry_run, cancel=cancel,
+            sniffer=sniffer,
+            harvest_first_pass=harvest_first_pass,
+            reading_duration_sec=reading_duration_sec,
+        )
+        return
+
     page.goto(class_url)
 
     # 课程标题
@@ -1993,9 +2320,14 @@ def run_auto_mode(
             "harvest_first_pass=True:答案没拿到也会强行提交,触发 review 模式扒答案进库"
         )
 
+    is_uai_only = bool(config.class_urls) and all("uai.unipus.cn" in u for u in config.class_urls)
+
     with sync_playwright() as p:
         try:
-            page, sniffer = _init_page(p, config)
+            if is_uai_only:
+                page, sniffer = _init_page_manual(p, config, start_url=config.class_urls[0])
+            else:
+                page, sniffer = _init_page(p, config)
             resolver = _build_resolver(page, config, sniffer)
             for url in config.class_urls:
                 _check_cancel(cancel)
@@ -2034,9 +2366,13 @@ def run_assist_mode(
 
     with sync_playwright() as p:
         try:
-            page, sniffer = _init_page(p, config)
+            page, sniffer = _init_page_manual(p, config)
+            context = page.context
             resolver = _build_resolver(page, config, sniffer)
-            logger.system("请先进入题目界面,然后回到本程序触发扫描")
+            logger.system(
+                "请在弹出的浏览器里自己登录（密码/短信/微信/学校认证/新版U校园都可以），"
+                "点进要做的题目页后，再回 WebUI 点【扫描当前页】"
+            )
             while True:
                 _check_cancel(cancel)
                 if trigger is None:
@@ -2050,18 +2386,23 @@ def run_assist_mode(
                             trigger.clear()
                             break
                 _check_cancel(cancel)
-                # 抓包记录每次手动触发都重置一次,聚焦当前页
-                sniffer.reset()
-                page.reload()
-                _close_dialog_if_any(page)
-                _install_popup_killer(page)
-                _dismiss_noise_popups(page)
+                # 自动聚焦到最新打开的标签页(防止点进课程开了新标签页)
+                open_pages = [pg for pg in context.pages if not pg.is_closed()]
+                if not open_pages:
+                    raise TargetClosedError("所有页面已关闭")
+                target_page = open_pages[-1]
+                sniffer.attach(target_page)
+                setattr(target_page, "_autounipus_sniffer", sniffer)
+                logger.info(f"[assist] 正在扫描当前标签页: {target_page.url}")
+                _close_dialog_if_any(target_page)
+                _install_popup_killer(target_page)
+                _dismiss_noise_popups(target_page)
                 ok, _redo = _answer_current_page(
-                    page, resolver, handlers,
-                    submit=False, dry_run=True,
+                    target_page, resolver, handlers,
+                    submit=not config.dry_run, dry_run=config.dry_run,
                 )
                 if ok:
-                    _print_title(page)
+                    _print_title(target_page)
                 else:
                     logger.error("当前页面没拿到答案,请确认是否在题目页")
         except CancelledError as e:
